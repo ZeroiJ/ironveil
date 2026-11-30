@@ -1,5 +1,46 @@
 # Ironveil Development Changelog
 
+## v0.6.3 — Camera Viewport & Larger World
+*2026-11-30*
+
+### Camera / World
+- Decoupled world map from terminal viewport in `src/main.rs`.
+- `UI_ROWS=7`; viewport `view_w=view_term_w`, `view_h=view_term_h-UI_ROWS`.
+- World size `world_w=(view_w*2).clamp(view_w,220)`, `world_h=(view_h*2).clamp(view_h,120)` for newly generated floors.
+- Camera centers on player in world coords, clamped to map edges; safe when world smaller than viewport.
+
+### Rendering
+- Added `world_to_screen` transform; all map/entity/decor/feature/item/monster/projectile/web/merchant rendering draws viewport cells/entities at screen coords.
+- `render_map`/`render_map_delta` iterate viewport; `render_map_delta` uses viewport-sized prev-visible buffer and full viewport redraw on camera move/size mismatch.
+- `erase_entity` converts world->screen, no-op offscreen.
+- UI/minimap anchored to viewport height; minimap remains world-based.
+
+### Gameplay / State
+- Movement/combat/input remain world-coord based; no gameplay rule changes.
+- Save/load keeps world coords; load and floor transitions recenter camera.
+- New floor generation uses larger world dimensions.
+
+---
+
+## v0.6.2 — Load Game & Visual Immersion
+*2026-11-30*
+
+### Load Game (Title Screen)
+- Wired `TitleChoice::LoadGame` in `src/main.rs` to real save loading.
+- No save: shows "No saved games found!" and returns to title.
+- Load error: shows error briefly and returns to title.
+- Successful load restores `player`, `current_floor`, `log`, `map`, `monsters`, and `ground_items` (`Vec<(x,y,Item)>` -> `HashMap<(usize,usize), Item>`), skipping character creation/new-game gear/map generation.
+- First floor-loop iteration consumes preloaded floor state; subsequent floor transitions generate/spawn normally.
+- Loaded entry matches in-game load visibility/render expectations (`update_visibility`, full render/minimap, "Game loaded!" log). Runtime-only state (`projectiles`, `webs`, `player_web_stuck`) defaults empty/zero.
+
+### Visual Immersion Pass (No Gameplay Changes)
+- Richer deterministic ASCII/color tile rendering in `src/main.rs` (`render_tile`): floor texture by `(x,y)` hash, clearer corridor vs room contrast, theme-aware walls/floors, atmospheric water/lava/chasm/chasm-edge glyphs/colors.
+- Preserved tile identity/readability: wall/floor/stairs/water/lava/chasm/corridor remain distinguishable; fog/visibility semantics unchanged.
+- Small dungeon feature visual tweaks (`render_dungeon_features`) with ASCII-safe glyphs/colors; entity symbols/meaning preserved.
+- Delta rendering caveat: base tiles remain static/deterministic; `render_map_delta` still refreshes on visibility changes. Pulsing/animated visuals remain in per-frame overlay passes.
+
+---
+
 ## v0.6.1 — BSP Dungeon Fixes & Quality Improvements
 *2026-04-04*
 

@@ -29,15 +29,72 @@ use std::time::{Duration, Instant};
 const MONSTER_TICK_MS: u64 = 500;
 const POLL_TIMEOUT_MS: u64 = 16; // ~60fps loop
 const PLAYER_PULSE_MS: u64 = 500; // Player blink/pulse speed
+const UI_ROWS: usize = 7;
 
-fn render_map(stdout: &mut std::io::Stdout, map: &Map, floor: i32) -> std::io::Result<()> {
-    execute!(stdout, cursor::MoveTo(0, 0))?;
-    for y in 0..map.height {
-        for x in 0..map.width {
-            execute!(stdout, cursor::MoveTo(x as u16, y as u16))?;
-            let visible = map.current_visibility[x][y];
-            let seen = map.visibility[x][y];
-            render_tile(stdout, map.tiles[x][y], map, x, y, floor, visible, seen)?;
+fn world_dims(view_w: usize, view_h: usize) -> (usize, usize) {
+    (
+        (view_w.saturating_mul(2)).clamp(view_w.max(1), 220),
+        (view_h.saturating_mul(2)).clamp(view_h.max(1), 120),
+    )
+}
+
+fn camera_pos(
+    player_x: usize,
+    player_y: usize,
+    view_w: usize,
+    view_h: usize,
+    world_w: usize,
+    world_h: usize,
+) -> (usize, usize) {
+    let max_x = world_w.saturating_sub(view_w);
+    let max_y = world_h.saturating_sub(view_h);
+    (
+        player_x.saturating_sub(view_w / 2).min(max_x),
+        player_y.saturating_sub(view_h / 2).min(max_y),
+    )
+}
+
+fn world_to_screen(
+    wx: usize,
+    wy: usize,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
+) -> Option<(u16, u16)> {
+    if wx < cam_x || wy < cam_y {
+        return None;
+    }
+    let sx = wx - cam_x;
+    let sy = wy - cam_y;
+    if sx < view_w && sy < view_h {
+        Some((sx as u16, sy as u16))
+    } else {
+        None
+    }
+}
+
+fn render_map(
+    stdout: &mut std::io::Stdout,
+    map: &Map,
+    floor: i32,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
+) -> std::io::Result<()> {
+    for sy in 0..view_h {
+        for sx in 0..view_w {
+            let wx = cam_x + sx;
+            let wy = cam_y + sy;
+            execute!(stdout, cursor::MoveTo(sx as u16, sy as u16))?;
+            if wx < map.width && wy < map.height {
+                let visible = map.current_visibility[wx][wy];
+                let seen = map.visibility[wx][wy];
+                render_tile(stdout, map.tiles[wx][wy], map, wx, wy, floor, visible, seen)?;
+            } else {
+                execute!(stdout, SetForegroundColor(Color::Black), Print(" "))?;
+            }
         }
     }
     Ok(())
@@ -47,27 +104,48 @@ fn render_map_delta(
     stdout: &mut std::io::Stdout,
     map: &Map,
     floor: i32,
-    prev_visibility: &mut Vec<Vec<bool>>,
+    prev_vis: &mut Vec<Vec<bool>>,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
+    cam_changed: bool,
 ) -> std::io::Result<()> {
-    for x in 0..map.width {
-        for y in 0..map.height {
-            let now_visible = map.current_visibility[x][y];
-            let now_explored = map.visibility[x][y];
-            let was_visible = prev_visibility[x][y];
+    if cam_changed || prev_vis.len() != view_w || prev_vis.first().map_or(true, |c| c.len() != view_h) {
+        *prev_vis = vec![vec![false; view_h]; view_w];
+        render_map(stdout, map, floor, cam_x, cam_y, view_w, view_h)?;
+        for sy in 0..view_h {
+            for sx in 0..view_w {
+                let wx = cam_x + sx;
+                let wy = cam_y + sy;
+                prev_vis[sx][sy] = wx < map.width && wy < map.height && map.current_visibility[wx][wy];
+            }
+        }
+        return Ok(());
+    }
 
+    for sy in 0..view_h {
+        for sx in 0..view_w {
+            let wx = cam_x + sx;
+            let wy = cam_y + sy;
+            let (now_visible, now_explored, tile) = if wx < map.width && wy < map.height {
+                (
+                    map.current_visibility[wx][wy],
+                    map.visibility[wx][wy],
+                    map.tiles[wx][wy],
+                )
+            } else {
+                (false, false, Tile::Wall)
+            };
+            let was_visible = prev_vis[sx][sy];
             if now_visible != was_visible {
-                execute!(stdout, cursor::MoveTo(x as u16, y as u16))?;
-                render_tile(
-                    stdout,
-                    map.tiles[x][y],
-                    map,
-                    x,
-                    y,
-                    floor,
-                    now_visible,
-                    now_explored,
-                )?;
-                prev_visibility[x][y] = now_visible;
+                execute!(stdout, cursor::MoveTo(sx as u16, sy as u16))?;
+                if wx < map.width && wy < map.height {
+                    render_tile(stdout, tile, map, wx, wy, floor, now_visible, now_explored)?;
+                } else {
+                    execute!(stdout, SetForegroundColor(Color::Black), Print(" "))?;
+                }
+                prev_vis[sx][sy] = now_visible;
             }
         }
     }
@@ -90,6 +168,7 @@ fn render_tile(
     }
 
     let room_type = map.get_room_type_at(x, y);
+    let hash = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)) as usize;
 
     let mut wall_char = match floor {
         1..=3 => '#',
@@ -97,15 +176,16 @@ fn render_tile(
         _ => '+',
     };
     let mut floor_char = match floor {
-        1..=3 => '.',
-        4..=6 => '.',
-        _ => '~',
+        1..=3 => ['.', '·', '.', '\''][hash % 4],
+        4..=6 => ['.', ',', '.', '`'][hash % 4],
+        _ => ['~', '.', '~', '-'][hash % 4],
     };
     let corridor_char = match floor {
-        1..=3 => '·',
-        4..=6 => ',',
-        _ => '~',
+        1..=3 => [':', '·', ':', '·'][hash % 4],
+        4..=6 => [',', ';', ',', '.'][hash % 4],
+        _ => ['-', '~', '-', '·'][hash % 4],
     };
+
     let mut wall_color = match floor {
         1..=3 => Color::Grey,
         4..=6 => Color::DarkYellow,
@@ -120,7 +200,11 @@ fn render_tile(
     match room_type {
         RoomType::Treasure => {
             wall_color = Color::Yellow;
-            floor_color = Color::DarkYellow;
+            floor_color = Color::Rgb {
+                r: 90,
+                g: 70,
+                b: 20,
+            };
         }
         RoomType::Trap => {
             floor_char = '^';
@@ -133,7 +217,11 @@ fn render_tile(
         }
         RoomType::Shop => {
             wall_color = Color::DarkYellow;
-            floor_color = Color::Yellow;
+            floor_color = Color::Rgb {
+                r: 70,
+                g: 55,
+                b: 15,
+            };
         }
         RoomType::Secret => {
             wall_char = '?';
@@ -146,7 +234,11 @@ fn render_tile(
 
     if !visible {
         wall_color = Color::DarkGrey;
-        floor_color = Color::Black;
+        floor_color = Color::Rgb {
+            r: 18,
+            g: 18,
+            b: 18,
+        };
     }
 
     match tile {
@@ -154,60 +246,74 @@ fn render_tile(
             execute!(stdout, SetForegroundColor(wall_color), Print(wall_char))?
         }
         Tile::Floor => {
-            let floor_char = if map.is_corridor(x, y) {
-                match floor {
-                    1..=3 => '·',
-                    4..=6 => ',',
-                    _ => '-',
-                }
+            let ch = if map.is_corridor(x, y) {
+                corridor_char
             } else {
                 floor_char
             };
-            execute!(stdout, SetForegroundColor(floor_color), Print(floor_char))?;
+            execute!(stdout, SetForegroundColor(floor_color), Print(ch))?;
         }
         Tile::Stairs => {
-            let color = if visible {
-                Color::Yellow
-            } else {
-                Color::DarkGrey
-            };
+            let color = if visible { Color::Yellow } else { Color::DarkGrey };
             execute!(stdout, SetForegroundColor(color), Print('>'))?;
         }
         Tile::ShallowWater => {
-            let color = if visible {
-                Color::Cyan
+            let (ch, color) = if visible {
+                (
+                    ['~', '~', '-', '~'][hash % 4],
+                    if hash % 2 == 0 {
+                        Color::Cyan
+                    } else {
+                        Color::Blue
+                    },
+                )
             } else {
-                Color::DarkGrey
+                ('~', Color::DarkGrey)
             };
-            execute!(stdout, SetForegroundColor(color), Print('~'))?;
+            execute!(stdout, SetForegroundColor(color), Print(ch))?;
         }
         Tile::DeepWater => {
-            let color = if visible {
-                Color::DarkBlue
+            let (ch, color) = if visible {
+                (['~', '=', '~', '~'][hash % 4], Color::DarkBlue)
             } else {
-                Color::DarkGrey
+                ('~', Color::DarkGrey)
             };
-            execute!(stdout, SetForegroundColor(color), Print('≈'))?;
+            execute!(stdout, SetForegroundColor(color), Print(ch))?;
         }
         Tile::Lava => {
-            let color = if visible { Color::Red } else { Color::DarkGrey };
-            execute!(stdout, SetForegroundColor(color), Print('≈'))?;
+            let (ch, color) = if visible {
+                (
+                    ['~', '^', '~', '='][hash % 4],
+                    if hash % 3 == 0 {
+                        Color::Yellow
+                    } else {
+                        Color::Red
+                    },
+                )
+            } else {
+                ('~', Color::DarkGrey)
+            };
+            execute!(stdout, SetForegroundColor(color), Print(ch))?;
         }
         Tile::Chasm => {
             let color = if visible {
-                Color::Black
+                Color::Rgb {
+                    r: 20,
+                    g: 0,
+                    b: 30,
+                }
             } else {
                 Color::DarkGrey
             };
             execute!(stdout, SetForegroundColor(color), Print(' '))?;
         }
         Tile::ChasmEdge => {
-            let color = if visible {
-                Color::DarkGrey
+            let (ch, color) = if visible {
+                (['░', '.', '░', ':'][hash % 4], Color::DarkGrey)
             } else {
-                Color::DarkGrey
+                ('░', Color::DarkGrey)
             };
-            execute!(stdout, SetForegroundColor(color), Print('░'))?;
+            execute!(stdout, SetForegroundColor(color), Print(ch))?;
         }
     }
     Ok(())
@@ -217,6 +323,10 @@ fn render_monsters(
     stdout: &mut std::io::Stdout,
     map: &Map,
     monsters: &[Monster],
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
     for monster in monsters {
         if monster.is_alive() {
@@ -227,6 +337,11 @@ fn render_monsters(
             if monster.is_phasing {
                 continue;
             }
+            let Some((sx, sy)) =
+                world_to_screen(monster.x, monster.y, cam_x, cam_y, view_w, view_h)
+            else {
+                continue;
+            };
             // Status effect colors override normal colors
             let color = if monster.stun_ticks > 0 {
                 Color::DarkGrey
@@ -265,7 +380,7 @@ fn render_monsters(
             };
             execute!(
                 stdout,
-                cursor::MoveTo(monster.x as u16, monster.y as u16),
+                cursor::MoveTo(sx, sy),
                 SetForegroundColor(color),
                 Print(monster.symbol)
             )?;
@@ -278,6 +393,10 @@ fn render_merchant_npc(
     stdout: &mut std::io::Stdout,
     map: &Map,
     current_floor: i32,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
     if current_floor <= 0 || current_floor % 3 != 0 {
         return Ok(());
@@ -289,12 +408,14 @@ fn render_merchant_npc(
         let cx = (room.x1 + room.x2) / 2;
         let cy = (room.y1 + room.y2) / 2;
         if cx < map.width && cy < map.height && map.current_visibility[cx][cy] {
-            execute!(
-                stdout,
-                cursor::MoveTo(cx as u16, cy as u16),
-                SetForegroundColor(Color::Yellow),
-                Print("$"),
-            )?;
+            if let Some((sx, sy)) = world_to_screen(cx, cy, cam_x, cam_y, view_w, view_h) {
+                execute!(
+                    stdout,
+                    cursor::MoveTo(sx, sy),
+                    SetForegroundColor(Color::Yellow),
+                    Print("$"),
+                )?;
+            }
         }
     }
     Ok(())
@@ -303,14 +424,20 @@ fn render_merchant_npc(
 fn render_projectiles(
     stdout: &mut std::io::Stdout,
     projectiles: &[Projectile],
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
     for proj in projectiles {
-        execute!(
-            stdout,
-            cursor::MoveTo(proj.x as u16, proj.y as u16),
-            SetForegroundColor(Color::Yellow),
-            Print(proj.symbol)
-        )?;
+        if let Some((sx, sy)) = world_to_screen(proj.x, proj.y, cam_x, cam_y, view_w, view_h) {
+            execute!(
+                stdout,
+                cursor::MoveTo(sx, sy),
+                SetForegroundColor(Color::Yellow),
+                Print(proj.symbol)
+            )?;
+        }
     }
     Ok(())
 }
@@ -319,11 +446,18 @@ fn render_ground_items(
     stdout: &mut std::io::Stdout,
     map: &Map,
     ground_items: &HashMap<(usize, usize), Item>,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
     for (&(x, y), item) in ground_items {
         if !map.current_visibility[x][y] {
             continue;
         }
+        let Some((sx, sy)) = world_to_screen(x, y, cam_x, cam_y, view_w, view_h) else {
+            continue;
+        };
         let color = if item.exotic_type.is_some() {
             Color::Red
         } else if item.is_artifact {
@@ -338,7 +472,7 @@ fn render_ground_items(
         };
         execute!(
             stdout,
-            cursor::MoveTo(x as u16, y as u16),
+            cursor::MoveTo(sx, sy),
             SetForegroundColor(color),
             Print(item.symbol)
         )?;
@@ -350,11 +484,18 @@ fn render_deco_objects(
     stdout: &mut std::io::Stdout,
     map: &Map,
     pulse_on: bool,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
     for (&(x, y), deco) in &map.deco_objects {
         if !map.current_visibility[x][y] {
             continue;
         }
+        let Some((sx, sy)) = world_to_screen(x, y, cam_x, cam_y, view_w, view_h) else {
+            continue;
+        };
 
         let (char, color) = match deco {
             DecoObject::Torch => {
@@ -375,24 +516,34 @@ fn render_deco_objects(
             DecoObject::Chest => ('$', Color::Yellow),
         };
 
-        execute!(stdout, cursor::MoveTo(x as u16, y as u16))?;
+        execute!(stdout, cursor::MoveTo(sx, sy))?;
         execute!(stdout, SetForegroundColor(color), Print(char))?;
     }
     Ok(())
 }
 
-fn render_dungeon_features(stdout: &mut std::io::Stdout, map: &Map) -> std::io::Result<()> {
+fn render_dungeon_features(
+    stdout: &mut std::io::Stdout,
+    map: &Map,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
+) -> std::io::Result<()> {
     for (&(x, y), feature) in &map.features {
         if !map.current_visibility[x][y] && !map.visibility[x][y] {
             continue;
         }
+        let Some((sx, sy)) = world_to_screen(x, y, cam_x, cam_y, view_w, view_h) else {
+            continue;
+        };
 
         let (ch, color) = match feature {
-            DungeonFeature::WallCrack => ('~', Color::DarkGrey),
-            DungeonFeature::FloorDebris => (',', Color::DarkYellow),
+            DungeonFeature::WallCrack => ('/', Color::DarkGrey),
+            DungeonFeature::FloorDebris => (',', Color::Rgb { r: 120, g: 90, b: 50 }),
             DungeonFeature::Bloodstain => ('*', Color::DarkRed),
             DungeonFeature::MossPatch => ('"', Color::DarkGreen),
-            DungeonFeature::ScorchMark => ('x', Color::DarkGrey),
+            DungeonFeature::ScorchMark => ('x', Color::Rgb { r: 80, g: 60, b: 60 }),
             DungeonFeature::WaterPuddle => ('~', Color::DarkCyan),
         };
 
@@ -402,7 +553,7 @@ fn render_dungeon_features(stdout: &mut std::io::Stdout, map: &Map) -> std::io::
             Color::DarkGrey
         };
 
-        execute!(stdout, cursor::MoveTo(x as u16, y as u16))?;
+        execute!(stdout, cursor::MoveTo(sx, sy))?;
         execute!(stdout, SetForegroundColor(draw_color), Print(ch))?;
     }
     Ok(())
@@ -414,7 +565,7 @@ fn render_minimap(
     player_x: usize,
     player_y: usize,
     term_width: u16,
-    map_height: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
     let mini_w: usize = 30;
     let mini_h: usize = 15;
@@ -423,7 +574,7 @@ fn render_minimap(
     let scale_y = map.height as f32 / mini_h as f32;
 
     let start_col = (term_width as usize).saturating_sub(mini_w + 2) as u16;
-    let start_row = map_height.saturating_sub(mini_h + 1) as u16;
+    let start_row = view_h.saturating_sub(mini_h + 1) as u16;
 
     execute!(
         stdout,
@@ -680,17 +831,23 @@ fn render_webs(
     stdout: &mut std::io::Stdout,
     map: &Map,
     webs: &std::collections::HashSet<(usize, usize)>,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
     for &(x, y) in webs {
         if !map.current_visibility[x][y] {
             continue;
         }
-        execute!(
-            stdout,
-            cursor::MoveTo(x as u16, y as u16),
-            SetForegroundColor(Color::White),
-            Print(":")
-        )?;
+        if let Some((sx, sy)) = world_to_screen(x, y, cam_x, cam_y, view_w, view_h) {
+            execute!(
+                stdout,
+                cursor::MoveTo(sx, sy),
+                SetForegroundColor(Color::White),
+                Print(":")
+            )?;
+        }
     }
     Ok(())
 }
@@ -842,8 +999,15 @@ fn erase_entity(
     x: usize,
     y: usize,
     floor: i32,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
-    execute!(stdout, cursor::MoveTo(x as u16, y as u16))?;
+    let Some((sx, sy)) = world_to_screen(x, y, cam_x, cam_y, view_w, view_h) else {
+        return Ok(());
+    };
+    execute!(stdout, cursor::MoveTo(sx, sy))?;
     let visible = map.current_visibility[x][y];
     let seen = map.visibility[x][y];
     render_tile(stdout, map.tiles[x][y], map, x, y, floor, visible, seen)?;
@@ -883,12 +1047,16 @@ fn process_projectiles(
     map: &Map,
     log: &mut Vec<String>,
     floor: i32,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
     let mut i = 0;
     while i < projectiles.len() {
         let old_x = projectiles[i].x;
         let old_y = projectiles[i].y;
-        erase_entity(stdout, map, old_x, old_y, floor)?;
+        erase_entity(stdout, map, old_x, old_y, floor, cam_x, cam_y, view_w, view_h)?;
 
         let still_alive = projectiles[i].advance(map);
 
@@ -948,6 +1116,10 @@ fn process_monsters(
     _ground_items: &mut HashMap<(usize, usize), Item>,
     current_floor: i32,
     webs: &mut HashSet<(usize, usize)>,
+    cam_x: usize,
+    cam_y: usize,
+    view_w: usize,
+    view_h: usize,
 ) -> std::io::Result<()> {
     let player_pos = (player.x, player.y);
     let all_positions = all_monster_positions(monsters);
@@ -981,7 +1153,7 @@ fn process_monsters(
                     log.push(msg);
                 }
                 monsters[i].death_pos = Some((monsters[i].x, monsters[i].y));
-                erase_entity(stdout, map, monsters[i].x, monsters[i].y, current_floor)?;
+                erase_entity(stdout, map, monsters[i].x, monsters[i].y, current_floor, cam_x, cam_y, view_w, view_h)?;
                 continue;
             }
         }
@@ -1115,7 +1287,7 @@ fn process_monsters(
                 }
 
                 if !blocked && map.is_walkable(nx, ny) {
-                    erase_entity(stdout, map, monsters[i].x, monsters[i].y, current_floor)?;
+                    erase_entity(stdout, map, monsters[i].x, monsters[i].y, current_floor, cam_x, cam_y, view_w, view_h)?;
                     monsters[i].x = nx;
                     monsters[i].y = ny;
                     // Wraith: exiting wall -> no longer phasing
@@ -1167,8 +1339,7 @@ fn process_monsters(
                                     map,
                                     monsters[i].x,
                                     monsters[i].y,
-                                    current_floor,
-                                )?;
+                                    current_floor, cam_x, cam_y, view_w, view_h)?;
                                 monsters[i].x = next2.0;
                                 monsters[i].y = next2.1;
                             }
@@ -1183,7 +1354,7 @@ fn process_monsters(
                     if nx == player.x && ny == player.y {
                         // Already handled by adjacent check in AI
                     } else {
-                        erase_entity(stdout, map, monsters[i].x, monsters[i].y, current_floor)?;
+                        erase_entity(stdout, map, monsters[i].x, monsters[i].y, current_floor, cam_x, cam_y, view_w, view_h)?;
                         monsters[i].x = nx;
                         monsters[i].y = ny;
                         // Check if now inside a wall
@@ -1350,7 +1521,7 @@ fn process_monsters(
                 if !candidates.is_empty() {
                     let idx = rng.random_range(0..candidates.len());
                     let (nx, ny) = candidates[idx];
-                    erase_entity(stdout, map, monsters[i].x, monsters[i].y, current_floor)?;
+                    erase_entity(stdout, map, monsters[i].x, monsters[i].y, current_floor, cam_x, cam_y, view_w, view_h)?;
                     monsters[i].x = nx;
                     monsters[i].y = ny;
                     log.push(
@@ -1366,7 +1537,7 @@ fn process_monsters(
 
 fn render_ui(
     stdout: &mut std::io::Stdout,
-    map_height: usize,
+    view_h: usize,
     current_floor: i32,
     player: &Player,
     log: &[String],
@@ -1401,7 +1572,7 @@ fn render_ui(
     );
     execute!(
         stdout,
-        cursor::MoveTo(0, map_height as u16 + 1),
+        cursor::MoveTo(0, view_h as u16 + 1),
         SetForegroundColor(Color::White),
         Clear(ClearType::UntilNewLine),
         Print(&status)
@@ -1411,7 +1582,7 @@ fn render_ui(
     let bar_start = "Floor: ".len() + "│ HP ".len() + 1;
     execute!(
         stdout,
-        cursor::MoveTo(bar_start as u16, map_height as u16 + 1),
+        cursor::MoveTo(bar_start as u16, view_h as u16 + 1),
         SetForegroundColor(hp_color),
         Print(&hp_bar)
     )?;
@@ -1443,7 +1614,7 @@ fn render_ui(
     );
     execute!(
         stdout,
-        cursor::MoveTo(0, map_height as u16 + 2),
+        cursor::MoveTo(0, view_h as u16 + 2),
         SetForegroundColor(Color::Cyan),
         Clear(ClearType::UntilNewLine),
         Print(&stat_line)
@@ -1515,7 +1686,7 @@ fn render_ui(
     );
     execute!(
         stdout,
-        cursor::MoveTo(0, map_height as u16 + 3),
+        cursor::MoveTo(0, view_h as u16 + 3),
         SetForegroundColor(Color::Cyan),
         Clear(ClearType::UntilNewLine),
         Print(&ability_line)
@@ -1525,7 +1696,7 @@ fn render_ui(
     for (i, msg) in log.iter().rev().take(3).enumerate() {
         execute!(
             stdout,
-            cursor::MoveTo(0, map_height as u16 + 4 + i as u16),
+            cursor::MoveTo(0, view_h as u16 + 4 + i as u16),
             SetForegroundColor(Color::Grey),
             Clear(ClearType::UntilNewLine),
             Print(msg)
@@ -1545,7 +1716,7 @@ fn render_ui(
 
                 execute!(
                     stdout,
-                    cursor::MoveTo(0, map_height as u16 + 4),
+                    cursor::MoveTo(0, view_h as u16 + 4),
                     SetForegroundColor(Color::DarkRed),
                     Clear(ClearType::UntilNewLine),
                     Print(format!("⚠ BOSS: {} │ {}", m.name, hp_bar))
@@ -1566,6 +1737,7 @@ fn main() -> std::io::Result<()> {
 
     'outer: loop {
         // --- TITLE SCREEN ---
+        let mut pending_load: Option<save_load::SaveData> = None;
         match ui::title_screen()? {
             ui::TitleChoice::Quit => {
                 execute!(stdout, cursor::Show)?;
@@ -1573,75 +1745,135 @@ fn main() -> std::io::Result<()> {
                 return Ok(());
             }
             ui::TitleChoice::LoadGame => {
-                // TODO: Implement save/load
-                let (tw, th) = terminal::size()?;
-                let _ = execute!(stdout, Clear(ClearType::All));
-                execute!(
-                    stdout,
-                    cursor::MoveTo(tw / 2 - 15, th / 2),
-                    SetForegroundColor(Color::Yellow),
-                    Print("No saved games found!")
-                )?;
-                stdout.flush()?;
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                continue;
+                if !save_load::has_save() {
+                    let (tw, th) = terminal::size()?;
+                    let _ = execute!(stdout, Clear(ClearType::All));
+                    execute!(
+                        stdout,
+                        cursor::MoveTo(tw / 2 - 15, th / 2),
+                        SetForegroundColor(Color::Yellow),
+                        Print("No saved games found!")
+                    )?;
+                    stdout.flush()?;
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    continue;
+                }
+                match save_load::load_game() {
+                    Ok(data) => {
+                        pending_load = Some(data);
+                    }
+                    Err(e) => {
+                        let (tw, th) = terminal::size()?;
+                        let _ = execute!(stdout, Clear(ClearType::All));
+                        let msg = format!("Load failed: {}", e);
+                        let msg_x = tw.saturating_sub(msg.len() as u16) / 2;
+                        execute!(
+                            stdout,
+                            cursor::MoveTo(msg_x, th / 2),
+                            SetForegroundColor(Color::Red),
+                            Print(msg)
+                        )?;
+                        stdout.flush()?;
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        continue;
+                    }
+                }
             }
             ui::TitleChoice::NewGame => {}
         }
 
-        // --- CHARACTER CREATION ---
-        let chosen_class = ui::character_creation_screen()?;
-        let p_color = player_color(chosen_class);
-
-        // Create player ONCE — persists across all floors
-        let (term_width, term_height) = terminal::size()?;
-        let map_width = term_width as usize;
-        let map_height = (term_height as usize).saturating_sub(7);
-        let mut first_map = Map::new(map_width, map_height, 1);
-        first_map.assign_room_types(1);
-        first_map.stamp_vaults(1);
-        first_map.generate_decorations();
-        first_map.place_lakes(1);
-        first_map.place_machines(1);
-        first_map.scatter_features(1);
-        let (spawn_x, spawn_y) = first_map.get_starting_position();
-
-        let mut player = Player::new(spawn_x, spawn_y, chosen_class);
-
-        // Give starting equipment based on class
-        let (start_weapon, start_armor, start_ring) = match chosen_class {
-            Class::Warrior => (
-                Some(items::warrior_starting_weapon()),
-                Some(items::warrior_starting_armor()),
+        let (
+            mut player,
+            mut current_floor,
+            mut last_key,
+            mut last_move_time,
+            mut cached_map,
+            mut preloaded_floor,
+            mut loaded_from_save,
+        ): (
+            Player,
+            i32,
+            Option<KeyCode>,
+            Instant,
+            Option<Map>,
+            Option<(Vec<Monster>, HashMap<(usize, usize), Item>)>,
+            bool,
+        ) = if let Some(data) = pending_load.take() {
+            let mut gi: HashMap<(usize, usize), Item> = HashMap::new();
+            for (x, y, item) in data.ground_items {
+                gi.insert((x, y), item);
+            }
+            log = data.log;
+            (
+                data.player,
+                data.current_floor,
                 None,
-            ),
-            Class::Rogue => (Some(items::rogue_starting_weapon()), None, None),
-            Class::Mage => (
-                Some(items::mage_starting_weapon()),
+                Instant::now(),
+                Some(data.map),
+                Some((data.monsters, gi)),
+                true,
+            )
+        } else {
+            // --- CHARACTER CREATION ---
+            let chosen_class = ui::character_creation_screen()?;
+            let p_color = player_color(chosen_class);
+
+            // Create player ONCE — persists across all floors
+            let (term_width, term_height) = terminal::size()?;
+            let view_w = term_width as usize;
+            let view_h = (term_height as usize).saturating_sub(UI_ROWS);
+            let (world_w, world_h) = world_dims(view_w, view_h);
+            let mut first_map = Map::new(world_w, world_h, 1);
+            first_map.assign_room_types(1);
+            first_map.stamp_vaults(1);
+            first_map.generate_decorations();
+            first_map.place_lakes(1);
+            first_map.place_machines(1);
+            first_map.scatter_features(1);
+            let (spawn_x, spawn_y) = first_map.get_starting_position();
+
+            let mut player = Player::new(spawn_x, spawn_y, chosen_class);
+
+            // Give starting equipment based on class
+            let (start_weapon, start_armor, start_ring) = match chosen_class {
+                Class::Warrior => (
+                    Some(items::warrior_starting_weapon()),
+                    Some(items::warrior_starting_armor()),
+                    None,
+                ),
+                Class::Rogue => (Some(items::rogue_starting_weapon()), None, None),
+                Class::Mage => (
+                    Some(items::mage_starting_weapon()),
+                    None,
+                    Some(items::mage_starting_ring()),
+                ),
+            };
+            player.equip_starting_gear(start_weapon, start_armor, start_ring);
+
+            log.clear();
+
+            (
+                player,
+                1i32,
                 None,
-                Some(items::mage_starting_ring()),
-            ),
+                Instant::now(),
+                Some(first_map),
+                None,
+                false,
+            )
         };
-        player.equip_starting_gear(start_weapon, start_armor, start_ring);
-
-        let mut current_floor = 1i32;
-        let mut last_key: Option<KeyCode> = None;
-        let mut last_move_time = Instant::now();
-        log.clear();
-
-        // Store first map in an Option so we can take() it once, then generate new maps
-        let mut cached_map: Option<Map> = Some(first_map);
 
         // Floor loop — player persists, map regenerates each floor
         'floor_loop: loop {
             let (term_width, term_height) = terminal::size()?;
-            let map_width = term_width as usize;
-            let map_height = (term_height as usize).saturating_sub(7);
+            let view_w = term_width as usize;
+            let view_h = (term_height as usize).saturating_sub(UI_ROWS);
+            let (world_w, world_h) = world_dims(view_w, view_h);
 
             let mut map = if let Some(m) = cached_map.take() {
                 m
             } else {
-                let mut m = Map::new(map_width, map_height, current_floor);
+                let mut m = Map::new(world_w, world_h, current_floor);
                 m.assign_room_types(current_floor);
                 m.stamp_vaults(current_floor);
                 m.generate_decorations();
@@ -1654,82 +1886,159 @@ fn main() -> std::io::Result<()> {
                 m
             };
 
-            // Delta visibility tracking for efficient fog of war rendering
-            let mut prev_visibility: Vec<Vec<bool>> = vec![vec![false; map.height]; map.width];
+            let mut cam_x;
+            let mut cam_y;
+            let mut prev_vis: Vec<Vec<bool>> = vec![vec![false; view_h]; view_w];
 
-            let mut monsters = map.spawn_monsters_for_floor(current_floor);
+            let (mut monsters, mut ground_items) = if let Some((m, gi)) = preloaded_floor.take() {
+                (m, gi)
+            } else {
+                (
+                    map.spawn_monsters_for_floor(current_floor),
+                    map.spawn_ground_items(current_floor),
+                )
+            };
             let mut projectiles: Vec<Projectile> = Vec::new();
-            let mut ground_items = map.spawn_ground_items(current_floor);
             let mut webs: HashSet<(usize, usize)> = HashSet::new();
             let mut player_web_stuck: i32 = 0;
             let mut last_monster_tick = Instant::now();
             let mut pulse_start_time = Instant::now();
 
-            // Progressive reveal animation - expand from player outward
-            // Medium speed: ~1-2 seconds to fully reveal
-            let max_reveal_radius = 12;
-            let frames_per_ring = 3; // ~50ms per ring at 60fps
+            let (cx, cy) = camera_pos(
+                player.x,
+                player.y,
+                view_w,
+                view_h,
+                map.width,
+                map.height,
+            );
+            cam_x = cx;
+            cam_y = cy;
 
-            execute!(stdout, Clear(ClearType::All))?;
-
-            // Show empty map first
-            map.reveal_all();
-            render_map(&mut stdout, &map, current_floor)?;
-            stdout.flush()?;
-
-            // Hide map again for animation
-            for y in 0..map.height {
-                for x in 0..map.width {
-                    map.current_visibility[x][y] = false;
+            if loaded_from_save {
+                loaded_from_save = false;
+                map.update_visibility(player.x, player.y, 8);
+                execute!(stdout, Clear(ClearType::All))?;
+                render_map(&mut stdout, &map, current_floor, cam_x, cam_y, view_w, view_h)?;
+                render_minimap(
+                    &mut stdout,
+                    &map,
+                    player.x,
+                    player.y,
+                    term_width,
+                    view_h,
+                )?;
+                prev_vis = vec![vec![false; view_h]; view_w];
+                for sy in 0..view_h {
+                    for sx in 0..view_w {
+                        let wx = cam_x + sx;
+                        let wy = cam_y + sy;
+                        prev_vis[sx][sy] =
+                            wx < map.width && wy < map.height && map.current_visibility[wx][wy];
+                    }
                 }
-            }
+                log.push("Game loaded!".to_string());
+            } else {
+                // Progressive reveal animation - expand from player outward
+                // Medium speed: ~1-2 seconds to fully reveal
+                let max_reveal_radius = 12;
+                let frames_per_ring = 3; // ~50ms per ring at 60fps
 
-            // Progressive reveal - ring by ring from player
-            let mut frame_count = 0;
-            for radius in 0..=max_reveal_radius {
-                // Add delay to make it visible to eye
-                if frame_count > 0 && frame_count % frames_per_ring == 0 {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                execute!(stdout, Clear(ClearType::All))?;
 
-                map.reveal_ring(player.x, player.y, radius);
-                render_map(&mut stdout, &map, current_floor)?;
+                // Show empty map first
+                map.reveal_all();
+                render_map(&mut stdout, &map, current_floor, cam_x, cam_y, view_w, view_h)?;
                 stdout.flush()?;
 
-                frame_count += 1;
-            }
-
-            map.reveal_all();
-            render_map(&mut stdout, &map, current_floor)?;
-            stdout.flush()?;
-
-            log.push(format!("Welcome to floor {}!", current_floor));
-
-            match current_floor {
-                5 | 10 | 15 => {
-                    execute!(stdout, Clear(ClearType::All))?;
-                    let (tw, th) = terminal::size()?;
-                    show_boss_intro(&mut stdout, current_floor, tw, th)?;
-                    execute!(stdout, Clear(ClearType::All))?;
-                    render_map(&mut stdout, &map, current_floor)?;
-                    prev_visibility = vec![vec![false; map.height]; map.width];
-                    log.push(
-                        match current_floor {
-                            5 => "The Goblin King awaits!",
-                            10 => "The Bone Dragon stirs!",
-                            _ => "The Shadow Lord has come!",
-                        }
-                        .to_string(),
-                    );
+                // Hide map again for animation
+                for y in 0..map.height {
+                    for x in 0..map.width {
+                        map.current_visibility[x][y] = false;
+                    }
                 }
-                _ => {}
+
+                // Progressive reveal - ring by ring from player
+                let mut frame_count = 0;
+                for radius in 0..=max_reveal_radius {
+                    // Add delay to make it visible to eye
+                    if frame_count > 0 && frame_count % frames_per_ring == 0 {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+
+                    map.reveal_ring(player.x, player.y, radius);
+                    render_map(&mut stdout, &map, current_floor, cam_x, cam_y, view_w, view_h)?;
+                    stdout.flush()?;
+
+                    frame_count += 1;
+                }
+
+                map.reveal_all();
+                render_map(&mut stdout, &map, current_floor, cam_x, cam_y, view_w, view_h)?;
+                stdout.flush()?;
+
+                log.push(format!("Welcome to floor {}!", current_floor));
+
+                match current_floor {
+                    5 | 10 | 15 => {
+                        execute!(stdout, Clear(ClearType::All))?;
+                        let (tw, th) = terminal::size()?;
+                        show_boss_intro(&mut stdout, current_floor, tw, th)?;
+                        execute!(stdout, Clear(ClearType::All))?;
+                        render_map(&mut stdout, &map, current_floor, cam_x, cam_y, view_w, view_h)?;
+                        prev_vis = vec![vec![false; view_h]; view_w];
+                        log.push(
+                            match current_floor {
+                                5 => "The Goblin King awaits!",
+                                10 => "The Bone Dragon stirs!",
+                                _ => "The Shadow Lord has come!",
+                            }
+                            .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+
+                prev_vis = vec![vec![false; view_h]; view_w];
+                for sy in 0..view_h {
+                    for sx in 0..view_w {
+                        let wx = cam_x + sx;
+                        let wy = cam_y + sy;
+                        prev_vis[sx][sy] =
+                            wx < map.width && wy < map.height && map.current_visibility[wx][wy];
+                    }
+                }
             }
 
             'inner: loop {
+                let (ncx, ncy) = camera_pos(
+                    player.x,
+                    player.y,
+                    view_w,
+                    view_h,
+                    map.width,
+                    map.height,
+                );
+                if ncx != cam_x || ncy != cam_y {
+                    cam_x = ncx;
+                    cam_y = ncy;
+                    render_map(&mut stdout, &map, current_floor, cam_x, cam_y, view_w, view_h)?;
+                    prev_vis = vec![vec![false; view_h]; view_w];
+                    for sy in 0..view_h {
+                        for sx in 0..view_w {
+                            let wx = cam_x + sx;
+                            let wy = cam_y + sy;
+                            prev_vis[sx][sy] = wx < map.width
+                                && wy < map.height
+                                && map.current_visibility[wx][wy];
+                        }
+                    }
+                }
+
                 // --- RENDER ---
                 render_ui(
                     &mut stdout,
-                    map_height,
+                    view_h,
                     current_floor,
                     &player,
                     &log,
@@ -1737,20 +2046,20 @@ fn main() -> std::io::Result<()> {
                     player.y,
                     &monsters,
                 )?;
-                render_webs(&mut stdout, &map, &webs)?;
-                render_dungeon_features(&mut stdout, &map)?;
-                render_deco_objects(&mut stdout, &map, true)?;
-                render_ground_items(&mut stdout, &map, &ground_items)?;
-                render_monsters(&mut stdout, &map, &monsters)?;
-                render_merchant_npc(&mut stdout, &map, current_floor)?;
-                render_projectiles(&mut stdout, &projectiles)?;
+                render_webs(&mut stdout, &map, &webs, cam_x, cam_y, view_w, view_h)?;
+                render_dungeon_features(&mut stdout, &map, cam_x, cam_y, view_w, view_h)?;
+                render_deco_objects(&mut stdout, &map, true, cam_x, cam_y, view_w, view_h)?;
+                render_ground_items(&mut stdout, &map, &ground_items, cam_x, cam_y, view_w, view_h)?;
+                render_monsters(&mut stdout, &map, &monsters, cam_x, cam_y, view_w, view_h)?;
+                render_merchant_npc(&mut stdout, &map, current_floor, cam_x, cam_y, view_w, view_h)?;
+                render_projectiles(&mut stdout, &projectiles, cam_x, cam_y, view_w, view_h)?;
                 render_minimap(
                     &mut stdout,
                     &map,
                     player.x,
                     player.y,
                     term_width,
-                    map_height,
+                    view_h,
                 )?;
 
                 // Player pulse effect - toggle between White and Yellow
@@ -1829,16 +2138,44 @@ fn main() -> std::io::Result<()> {
                                             current_floor = data.current_floor;
                                             log = data.log;
                                             map.update_visibility(player.x, player.y, 8);
+                                            let (ncx, ncy) = camera_pos(
+                                                player.x,
+                                                player.y,
+                                                view_w,
+                                                view_h,
+                                                map.width,
+                                                map.height,
+                                            );
+                                            cam_x = ncx;
+                                            cam_y = ncy;
                                             execute!(stdout, Clear(ClearType::All))?;
-                                            render_map(&mut stdout, &map, current_floor)?;
+                                            render_map(
+                                                &mut stdout,
+                                                &map,
+                                                current_floor,
+                                                cam_x,
+                                                cam_y,
+                                                view_w,
+                                                view_h,
+                                            )?;
                                             render_minimap(
                                                 &mut stdout,
                                                 &map,
                                                 player.x,
                                                 player.y,
                                                 term_width,
-                                                map_height,
+                                                view_h,
                                             )?;
+                                            prev_vis = vec![vec![false; view_h]; view_w];
+                                            for sy in 0..view_h {
+                                                for sx in 0..view_w {
+                                                    let wx = cam_x + sx;
+                                                    let wy = cam_y + sy;
+                                                    prev_vis[sx][sy] = wx < map.width
+                                                        && wy < map.height
+                                                        && map.current_visibility[wx][wy];
+                                                }
+                                            }
                                             log.push("Game loaded!".to_string());
                                         }
                                         Err(e) => log.push(format!("Load failed: {}", e)),
@@ -1846,16 +2183,44 @@ fn main() -> std::io::Result<()> {
                                 }
                                 KeyCode::Tab => {
                                     ui::inventory_screen(&mut player)?;
+                                    let (ncx, ncy) = camera_pos(
+                                        player.x,
+                                        player.y,
+                                        view_w,
+                                        view_h,
+                                        map.width,
+                                        map.height,
+                                    );
+                                    cam_x = ncx;
+                                    cam_y = ncy;
                                     execute!(stdout, Clear(ClearType::All))?;
-                                    render_map(&mut stdout, &map, current_floor)?;
+                                    render_map(
+                                        &mut stdout,
+                                        &map,
+                                        current_floor,
+                                        cam_x,
+                                        cam_y,
+                                        view_w,
+                                        view_h,
+                                    )?;
                                     render_minimap(
                                         &mut stdout,
                                         &map,
                                         player.x,
                                         player.y,
                                         term_width,
-                                        map_height,
+                                        view_h,
                                     )?;
+                                    prev_vis = vec![vec![false; view_h]; view_w];
+                                    for sy in 0..view_h {
+                                        for sx in 0..view_w {
+                                            let wx = cam_x + sx;
+                                            let wy = cam_y + sy;
+                                            prev_vis[sx][sy] = wx < map.width
+                                                && wy < map.height
+                                                && map.current_visibility[wx][wy];
+                                        }
+                                    }
                                     last_monster_tick = Instant::now();
                                     continue 'inner;
                                 }
@@ -1864,16 +2229,44 @@ fn main() -> std::io::Result<()> {
                                         == map::RoomType::Shop
                                     {
                                         ui::shop_screen(&mut player)?;
+                                        let (ncx, ncy) = camera_pos(
+                                            player.x,
+                                            player.y,
+                                            view_w,
+                                            view_h,
+                                            map.width,
+                                            map.height,
+                                        );
+                                        cam_x = ncx;
+                                        cam_y = ncy;
                                         execute!(stdout, Clear(ClearType::All))?;
-                                        render_map(&mut stdout, &map, current_floor)?;
+                                        render_map(
+                                            &mut stdout,
+                                            &map,
+                                            current_floor,
+                                            cam_x,
+                                            cam_y,
+                                            view_w,
+                                            view_h,
+                                        )?;
                                         render_minimap(
                                             &mut stdout,
                                             &map,
                                             player.x,
                                             player.y,
                                             term_width,
-                                            map_height,
+                                            view_h,
                                         )?;
+                                        prev_vis = vec![vec![false; view_h]; view_w];
+                                        for sy in 0..view_h {
+                                            for sx in 0..view_w {
+                                                let wx = cam_x + sx;
+                                                let wy = cam_y + sy;
+                                                prev_vis[sx][sy] = wx < map.width
+                                                    && wy < map.height
+                                                    && map.current_visibility[wx][wy];
+                                            }
+                                        }
                                         last_monster_tick = Instant::now();
                                         continue 'inner;
                                     }
@@ -1978,8 +2371,7 @@ fn main() -> std::io::Result<()> {
                                                             &map,
                                                             kx,
                                                             ky,
-                                                            current_floor,
-                                                        )?;
+                                                            current_floor, cam_x, cam_y, view_w, view_h)?;
                                                         let level_msgs = player.gain_xp(xp);
                                                         log.push(format!("+{} XP", xp));
                                                         for msg in level_msgs {
@@ -2382,8 +2774,7 @@ fn main() -> std::io::Result<()> {
                                                     &map,
                                                     player.x,
                                                     player.y,
-                                                    current_floor,
-                                                )?;
+                                                    current_floor, cam_x, cam_y, view_w, view_h)?;
                                                 let mut land_x = player.x as i32;
                                                 let mut land_y = player.y as i32;
                                                 for _ in 1..=4 {
@@ -2557,8 +2948,7 @@ fn main() -> std::io::Result<()> {
                                                                 &map,
                                                                 monsters[mi].x,
                                                                 monsters[mi].y,
-                                                                current_floor,
-                                                            )?;
+                                                                current_floor, cam_x, cam_y, view_w, view_h)?;
                                                         }
                                                     }
                                                 }
@@ -2643,8 +3033,7 @@ fn main() -> std::io::Result<()> {
                                                                 &map,
                                                                 m.x,
                                                                 m.y,
-                                                                current_floor,
-                                                            )?;
+                                                                current_floor, cam_x, cam_y, view_w, view_h)?;
                                                         }
                                                         break;
                                                     }
@@ -2745,8 +3134,7 @@ fn main() -> std::io::Result<()> {
                                                                 &map,
                                                                 m.x,
                                                                 m.y,
-                                                                current_floor,
-                                                            )?;
+                                                                current_floor, cam_x, cam_y, view_w, view_h)?;
                                                         }
                                                         break;
                                                     }
@@ -2909,8 +3297,7 @@ fn main() -> std::io::Result<()> {
                                                 &map,
                                                 dpos.0,
                                                 dpos.1,
-                                                current_floor,
-                                            )?;
+                                                current_floor, cam_x, cam_y, view_w, view_h)?;
 
                                             // XP reward
                                             let xp = monsters[i].xp_value();
@@ -3031,8 +3418,7 @@ fn main() -> std::io::Result<()> {
                                         &map,
                                         player.x,
                                         player.y,
-                                        current_floor,
-                                    )?;
+                                        current_floor, cam_x, cam_y, view_w, view_h)?;
 
                                     // Web stuck: skip movement if player is stuck
                                     if player_web_stuck > 0 {
@@ -3044,11 +3430,27 @@ fn main() -> std::io::Result<()> {
                                         player.x = next_x;
                                         player.y = next_y;
                                         map.update_visibility(player.x, player.y, 8);
+                                        let (ncx, ncy) = camera_pos(
+                                            player.x,
+                                            player.y,
+                                            view_w,
+                                            view_h,
+                                            map.width,
+                                            map.height,
+                                        );
+                                        let cam_changed = ncx != cam_x || ncy != cam_y;
+                                        cam_x = ncx;
+                                        cam_y = ncy;
                                         render_map_delta(
                                             &mut stdout,
                                             &map,
                                             current_floor,
-                                            &mut prev_visibility,
+                                            &mut prev_vis,
+                                            cam_x,
+                                            cam_y,
+                                            view_w,
+                                            view_h,
+                                            cam_changed,
                                         )?;
                                         render_minimap(
                                             &mut stdout,
@@ -3056,7 +3458,7 @@ fn main() -> std::io::Result<()> {
                                             player.x,
                                             player.y,
                                             term_width,
-                                            map_height,
+                                            view_h,
                                         )?;
 
                                         // Check if player stepped on a web
@@ -3258,6 +3660,10 @@ fn main() -> std::io::Result<()> {
                         &map,
                         &mut log,
                         current_floor,
+                        cam_x,
+                        cam_y,
+                        view_w,
+                        view_h,
                     )?;
 
                     process_monsters(
@@ -3270,6 +3676,10 @@ fn main() -> std::io::Result<()> {
                         &mut ground_items,
                         current_floor,
                         &mut webs,
+                        cam_x,
+                        cam_y,
+                        view_w,
+                        view_h,
                     )?;
                 }
 
